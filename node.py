@@ -17,7 +17,8 @@ PEERS = {addr.split(":")[0]: addr for addr in os.environ["PEERS"].split(",")}
 
 lock = Lock()
 outbox = {peer: SimpleQueue() for peer in PEERS}
-received = {peer: 0 for peer in PEERS}
+last_seq = {peer: 0 for peer in PEERS}
+
 messages = []
 lamport = 0
 clock = Counter()
@@ -64,11 +65,15 @@ def say(text):
     deliver_ready()
 
 
+def covers(counts, required):
+    return all(counts.get(n, 0) >= value for n, value in required.items())
+
+
 def deliver_ready():
     global lamport
     while pending:
         for i, event in enumerate(pending):
-            if all(seen[n] >= total for n, total in event["seen"].items()):
+            if covers(seen, event["seen"]):
                 break
         else:
             return
@@ -79,10 +84,6 @@ def deliver_ready():
         clock[NODE_ID] += 1
         messages.append(message)
         seen[message["from"]] += 1
-
-
-def covers(vc, other):
-    return all(vc.get(n, 0) >= value for n, value in other.items())
 
 
 def merge(key, version):
@@ -118,7 +119,7 @@ def mark(sid, sender=None):
 def receive(event):
     global balance
     sender = event["from"]
-    if event["seq"] <= received[sender]:
+    if event["seq"] <= last_seq[sender]:
         return
     if event["kind"] == "chat":
         pending.append(event)
@@ -132,7 +133,7 @@ def receive(event):
                 snapshot["in_flight"][sender].append(event["amount"])
     elif event["kind"] == "marker":
         mark(event["id"], sender)
-    received[sender] = event["seq"]
+    last_seq[sender] = event["seq"]
 
 
 def get(path):
@@ -141,7 +142,8 @@ def get(path):
     if path == "/log":
         return 200, {"messages": messages.copy()}
     if path.startswith("/kv/"):
-        return 200, {"versions": store.get(path[4:], [])}
+        key = path.removeprefix("/kv/")
+        return 200, {"versions": store.get(key, [])}
     if path == "/balance":
         return 200, {"balance": balance}
     if path.startswith("/snapshot/"):
@@ -165,8 +167,10 @@ def post(path, body):
         receive(body)
     elif path == "/transfer":
         peer, amount = body.get("to"), body.get("amount")
-        if not isinstance(peer, str) or peer not in PEERS or type(amount) is not int or amount <= 0:
-            return 400, {"error": "expected a peer and a positive integer amount"}
+        if not isinstance(peer, str) or peer not in PEERS:
+            return 400, {"error": "unknown peer"}
+        if type(amount) is not int or amount <= 0:
+            return 400, {"error": "expected a positive integer amount"}
         balance -= amount
         outbox[peer].put({"kind": "transfer", "amount": amount})
     elif path == "/snapshot":
@@ -221,8 +225,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(400, {"error": "expected a value and a context object"})
         if any(type(n) is not int or n < 0 for n in context.values()):
             return self.reply(400, {"error": "invalid version counter"})
+        key = self.path.removeprefix("/kv/")
         with lock:
-            put(self.path[4:], body["value"], context)
+            put(key, body["value"], context)
         self.reply(200, {})
 
     def log_message(self, *args):
