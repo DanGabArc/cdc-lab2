@@ -158,12 +158,14 @@ def get(path):
 def post(path, body):
     global balance
     if path == "/say":
+        if not isinstance(body.get("text"), str):
+            return 400, {"error": "expected message text"}
         say(body["text"])
     elif path == "/receive":
         receive(body)
     elif path == "/transfer":
-        peer, amount = body["to"], body["amount"]
-        if peer not in PEERS or type(amount) is not int or amount <= 0:
+        peer, amount = body.get("to"), body.get("amount")
+        if not isinstance(peer, str) or peer not in PEERS or type(amount) is not int or amount <= 0:
             return 400, {"error": "expected a peer and a positive integer amount"}
         balance -= amount
         outbox[peer].put({"kind": "transfer", "amount": amount})
@@ -186,7 +188,14 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def body(self):
-        return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
+        try:
+            size = int(self.headers.get("Content-Length", 0))
+            body = json.loads(self.rfile.read(size) if size else b"{}")
+            if isinstance(body, dict):
+                return body
+        except ValueError:
+            pass
+        self.reply(400, {"error": "expected a JSON object"})
 
     def do_GET(self):
         with lock:
@@ -195,6 +204,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = self.body()
+        if body is None:
+            return
         with lock:
             status, answer = post(self.path, body)
         self.reply(status, answer)
@@ -203,8 +214,15 @@ class Handler(BaseHTTPRequestHandler):
         if not self.path.startswith("/kv/"):
             return self.reply(404, {})
         body = self.body()
+        if body is None:
+            return
+        context = body.get("context", {})
+        if "value" not in body or not isinstance(context, dict):
+            return self.reply(400, {"error": "expected a value and a context object"})
+        if any(type(n) is not int or n < 0 for n in context.values()):
+            return self.reply(400, {"error": "invalid version counter"})
         with lock:
-            put(self.path[4:], body["value"], body.get("context", {}))
+            put(self.path[4:], body["value"], context)
         self.reply(200, {})
 
     def log_message(self, *args):
