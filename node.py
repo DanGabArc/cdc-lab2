@@ -10,6 +10,7 @@ from itertools import count
 from queue import SimpleQueue
 from threading import Lock, Thread
 from urllib.request import Request, urlopen
+from uuid import uuid4
 
 NODE_ID = os.environ["NODE_ID"]
 PEERS = {addr.split(":")[0]: addr for addr in os.environ["PEERS"].split(",")}
@@ -25,6 +26,9 @@ pending = []
 
 store = {}
 writes = Counter()
+
+balance = 1000
+snapshots = {}
 
 
 def send_loop(peer):
@@ -99,7 +103,20 @@ def put(key, value, context):
     broadcast({"kind": "write", "key": key, "version": version})
 
 
+def mark(sid, sender=None):
+    if sid not in snapshots:
+        snapshots[sid] = {
+            "balance": balance,
+            "in_flight": {peer: [] for peer in PEERS},
+            "open": set(PEERS),
+        }
+        broadcast({"kind": "marker", "id": sid})
+    if sender is not None:
+        snapshots[sid]["open"].discard(sender)
+
+
 def receive(event):
+    global balance
     sender = event["from"]
     if event["seq"] <= received[sender]:
         return
@@ -108,7 +125,55 @@ def receive(event):
         deliver_ready()
     elif event["kind"] == "write":
         merge(event["key"], event["version"])
+    elif event["kind"] == "transfer":
+        balance += event["amount"]
+        for snapshot in snapshots.values():
+            if sender in snapshot["open"]:
+                snapshot["in_flight"][sender].append(event["amount"])
+    elif event["kind"] == "marker":
+        mark(event["id"], sender)
     received[sender] = event["seq"]
+
+
+def get(path):
+    if path == "/health":
+        return 200, {"node": NODE_ID}
+    if path == "/log":
+        return 200, {"messages": messages.copy()}
+    if path.startswith("/kv/"):
+        return 200, {"versions": store.get(path[4:], [])}
+    if path == "/balance":
+        return 200, {"balance": balance}
+    if path.startswith("/snapshot/"):
+        snapshot = snapshots.get(path.removeprefix("/snapshot/"))
+        if snapshot is not None:
+            return 200, {
+                "done": not snapshot["open"],
+                "balance": snapshot["balance"],
+                "in_flight": {n: amounts.copy() for n, amounts in snapshot["in_flight"].items()},
+            }
+    return 404, {}
+
+
+def post(path, body):
+    global balance
+    if path == "/say":
+        say(body["text"])
+    elif path == "/receive":
+        receive(body)
+    elif path == "/transfer":
+        peer, amount = body["to"], body["amount"]
+        if peer not in PEERS or type(amount) is not int or amount <= 0:
+            return 400, {"error": "expected a peer and a positive integer amount"}
+        balance -= amount
+        outbox[peer].put({"kind": "transfer", "amount": amount})
+    elif path == "/snapshot":
+        sid = uuid4().hex
+        mark(sid)
+        return 200, {"id": sid}
+    else:
+        return 404, {}
+    return 200, {}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -124,28 +189,15 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
 
     def do_GET(self):
-        if self.path == "/health":
-            return self.reply(200, {"node": NODE_ID})
-        if self.path == "/log":
-            with lock:
-                log = messages.copy()
-            return self.reply(200, {"messages": log})
-        if self.path.startswith("/kv/"):
-            with lock:
-                versions = store.get(self.path[4:], [])
-            return self.reply(200, {"versions": versions})
-        self.reply(404, {})
+        with lock:
+            status, answer = get(self.path)
+        self.reply(status, answer)
 
     def do_POST(self):
         body = self.body()
         with lock:
-            if self.path == "/say":
-                say(body["text"])
-            elif self.path == "/receive":
-                receive(body)
-            else:
-                body = None
-        self.reply(404 if body is None else 200, {})
+            status, answer = post(self.path, body)
+        self.reply(status, answer)
 
     def do_PUT(self):
         if not self.path.startswith("/kv/"):
