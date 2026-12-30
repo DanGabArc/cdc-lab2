@@ -1,10 +1,60 @@
-"""One node. Start from this file or replace it: any language is fine, only the HTTP API counts."""
+"""One in-memory node in the lab cluster."""
 import json
 import os
+import time
+from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import count
+from queue import SimpleQueue
+from threading import Lock, Thread
+from urllib.request import Request, urlopen
 
-NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
-PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
+NODE_ID = os.environ["NODE_ID"]
+PEERS = {addr.split(":")[0]: addr for addr in os.environ["PEERS"].split(",")}
+
+lock = Lock()
+outbox = {peer: SimpleQueue() for peer in PEERS}
+received = {peer: 0 for peer in PEERS}
+messages = []
+lamport = 0
+
+
+def send_loop(peer):
+    url = f"http://{PEERS[peer]}/receive"
+    for seq in count(1):
+        event = outbox[peer].get()
+        data = json.dumps({"from": NODE_ID, "seq": seq, **event}).encode()
+        request = Request(url, data, {"Content-Type": "application/json"})
+        # Finish this event before sending the next one on this channel.
+        while True:
+            try:
+                with urlopen(request, timeout=1) as response:
+                    if response.status == 200:
+                        break
+            except (OSError, HTTPException):
+                pass
+            time.sleep(0.1)
+
+
+def say(text):
+    global lamport
+    lamport += 1
+    message = {"from": NODE_ID, "text": text, "lamport": lamport}
+    messages.append(message)
+    for queue in outbox.values():
+        queue.put({"message": message})
+
+
+def receive(event):
+    global lamport
+    sender = event["from"]
+    if event["seq"] <= received[sender]:
+        return
+    message = event["message"]
+    lamport = max(lamport, message["lamport"]) + 1
+    messages.append(message)
+    received[sender] = event["seq"]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -22,16 +72,35 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             return self.reply(200, {"node": NODE_ID})
-        self.reply(404, {"error": "not implemented"})       # TODO: /log (Part 1), /kv/<key> (Part 4)
+        if self.path == "/log":
+            with lock:
+                log = messages.copy()
+            return self.reply(200, {"messages": log})
+        self.reply(404, {})
 
     def do_POST(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /say (Part 1)
-
-    def do_PUT(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
+        body = self.body()
+        with lock:
+            if self.path == "/say":
+                say(body["text"])
+            elif self.path == "/receive":
+                receive(body)
+            else:
+                body = None
+        self.reply(404 if body is None else 200, {})
 
     def log_message(self, *args):
         pass
 
 
-ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
+class Server(ThreadingHTTPServer):
+    pool = ThreadPoolExecutor(max_workers=16)
+
+    def process_request(self, request, client_address):
+        self.pool.submit(self.process_request_thread, request, client_address)
+
+
+if __name__ == "__main__":
+    for peer in PEERS:
+        Thread(target=send_loop, args=(peer,), daemon=True).start()
+    Server(("0.0.0.0", 8000), Handler).serve_forever()
