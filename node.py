@@ -20,6 +20,8 @@ received = {peer: 0 for peer in PEERS}
 messages = []
 lamport = 0
 clock = Counter()
+seen = Counter()
+pending = []
 
 
 def send_loop(peer):
@@ -44,22 +46,37 @@ def say(text):
     lamport += 1
     clock[NODE_ID] += 1
     message = {"from": NODE_ID, "text": text, "lamport": lamport, "vc": dict(clock)}
+    event = {"message": message, "seen": dict(seen)}
     messages.append(message)
+    seen[NODE_ID] += 1
     for queue in outbox.values():
-        queue.put({"message": message})
+        queue.put(event)
+    deliver_ready()
+
+
+def deliver_ready():
+    global lamport
+    while pending:
+        for i, event in enumerate(pending):
+            if all(seen[n] >= total for n, total in event["seen"].items()):
+                break
+        else:
+            return
+        message = pending.pop(i)["message"]
+        lamport = max(lamport, message["lamport"]) + 1
+        for node, value in message["vc"].items():
+            clock[node] = max(clock[node], value)
+        clock[NODE_ID] += 1
+        messages.append(message)
+        seen[message["from"]] += 1
 
 
 def receive(event):
-    global lamport
     sender = event["from"]
     if event["seq"] <= received[sender]:
         return
-    message = event["message"]
-    lamport = max(lamport, message["lamport"]) + 1
-    for node, value in message["vc"].items():
-        clock[node] = max(clock[node], value)
-    clock[NODE_ID] += 1
-    messages.append(message)
+    pending.append(event)
+    deliver_ready()
     received[sender] = event["seq"]
 
 
