@@ -23,6 +23,9 @@ clock = Counter()
 seen = Counter()
 pending = []
 
+store = {}
+writes = Counter()
+
 
 def send_loop(peer):
     url = f"http://{PEERS[peer]}/receive"
@@ -41,16 +44,19 @@ def send_loop(peer):
             time.sleep(0.1)
 
 
+def broadcast(event):
+    for queue in outbox.values():
+        queue.put(event)
+
+
 def say(text):
     global lamport
     lamport += 1
     clock[NODE_ID] += 1
     message = {"from": NODE_ID, "text": text, "lamport": lamport, "vc": dict(clock)}
-    event = {"message": message, "seen": dict(seen)}
+    broadcast({"kind": "chat", "message": message, "seen": dict(seen)})
     messages.append(message)
     seen[NODE_ID] += 1
-    for queue in outbox.values():
-        queue.put(event)
     deliver_ready()
 
 
@@ -71,12 +77,37 @@ def deliver_ready():
         seen[message["from"]] += 1
 
 
+def covers(vc, other):
+    return all(vc.get(n, 0) >= value for n, value in other.items())
+
+
+def merge(key, version):
+    versions = store.get(key, [])
+    vc = version["vc"]
+    if any(covers(old["vc"], vc) for old in versions):
+        return
+    keep = [old for old in versions if not covers(vc, old["vc"])]
+    store[key] = keep + [version]
+
+
+def put(key, value, context):
+    vc = context.copy()
+    writes[key] = max(writes[key], vc.get(NODE_ID, 0)) + 1
+    vc[NODE_ID] = writes[key]
+    version = {"value": value, "vc": vc}
+    merge(key, version)
+    broadcast({"kind": "write", "key": key, "version": version})
+
+
 def receive(event):
     sender = event["from"]
     if event["seq"] <= received[sender]:
         return
-    pending.append(event)
-    deliver_ready()
+    if event["kind"] == "chat":
+        pending.append(event)
+        deliver_ready()
+    elif event["kind"] == "write":
+        merge(event["key"], event["version"])
     received[sender] = event["seq"]
 
 
@@ -99,6 +130,10 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 log = messages.copy()
             return self.reply(200, {"messages": log})
+        if self.path.startswith("/kv/"):
+            with lock:
+                versions = store.get(self.path[4:], [])
+            return self.reply(200, {"versions": versions})
         self.reply(404, {})
 
     def do_POST(self):
@@ -111,6 +146,14 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 body = None
         self.reply(404 if body is None else 200, {})
+
+    def do_PUT(self):
+        if not self.path.startswith("/kv/"):
+            return self.reply(404, {})
+        body = self.body()
+        with lock:
+            put(self.path[4:], body["value"], body.get("context", {}))
+        self.reply(200, {})
 
     def log_message(self, *args):
         pass
