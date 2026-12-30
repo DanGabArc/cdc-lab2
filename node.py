@@ -2,6 +2,7 @@
 import json
 import os
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,6 +19,7 @@ outbox = {peer: SimpleQueue() for peer in PEERS}
 received = {peer: 0 for peer in PEERS}
 messages = []
 lamport = 0
+clock = Counter()
 
 
 def send_loop(peer):
@@ -40,7 +42,8 @@ def send_loop(peer):
 def say(text):
     global lamport
     lamport += 1
-    message = {"from": NODE_ID, "text": text, "lamport": lamport}
+    clock[NODE_ID] += 1
+    message = {"from": NODE_ID, "text": text, "lamport": lamport, "vc": dict(clock)}
     messages.append(message)
     for queue in outbox.values():
         queue.put({"message": message})
@@ -53,6 +56,9 @@ def receive(event):
         return
     message = event["message"]
     lamport = max(lamport, message["lamport"]) + 1
+    for node, value in message["vc"].items():
+        clock[node] = max(clock[node], value)
+    clock[NODE_ID] += 1
     messages.append(message)
     received[sender] = event["seq"]
 
